@@ -16,7 +16,7 @@ from typing import Any, Dict, List
 
 from openai import OpenAI
 
-from env import EmailTriageEnv, Action
+from triage_env import EmailTriageEnv, Action
 
 
 # ---------------------------------------------------------------------------

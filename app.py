@@ -9,8 +9,8 @@ import os
 
 import gradio as gr
 
-from env import EmailTriageEnv, Action
-from env.tasks import TASKS
+from triage_env import EmailTriageEnv, Action
+from triage_env.tasks import TASKS
 
 
 # ---------------------------------------------------------------------------
@@ -151,7 +151,7 @@ escalate to the right team, and write responses. Three difficulty levels.
 
     with gr.Tab("API Usage"):
         gr.Code(
-            value="""from env import EmailTriageEnv, Action
+            value="""from triage_env import EmailTriageEnv, Action
 
 env = EmailTriageEnv(task_id="easy_triage")
 obs = env.reset()
