@@ -174,7 +174,6 @@ while True:
 state = env.state()
 print(state.model_dump_json(indent=2))
 """,
-            language="python",
             label="Python API Example",
         )
 
