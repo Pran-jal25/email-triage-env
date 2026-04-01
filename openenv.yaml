@@ -1,0 +1,99 @@
+name: email-triage-env
+version: "1.0.0"
+description: >
+  A real-world OpenEnv environment simulating customer support inbox triage.
+  An AI agent processes emails one at a time, assigning priority and category,
+  deciding whether to escalate, and writing responses where needed.
+
+tags:
+  - openenv
+  - email-triage
+  - customer-support
+  - nlp
+  - real-world
+
+author: AI_MODEL
+license: MIT
+
+environment:
+  class: env.EmailTriageEnv
+  module: env.environment
+
+observation_space:
+  type: object
+  description: Current email + inbox context
+  fields:
+    email:
+      type: object
+      fields:
+        id: string
+        subject: string
+        body: string
+        sender: string
+        timestamp: string
+    inbox_remaining: integer
+    step_number: integer
+    task_id: string
+    task_description: string
+    context: object
+
+action_space:
+  type: object
+  description: Triage decision for the current email
+  fields:
+    action_type:
+      type: enum
+      values: [triage, respond, escalate, archive, skip]
+      required: true
+    priority:
+      type: enum
+      values: [urgent, high, normal, low]
+    category:
+      type: enum
+      values: [billing, technical, general, spam, complaint, request]
+    response_text:
+      type: string
+      description: Customer reply (used with action_type=respond)
+    escalate_to:
+      type: enum
+      values: [billing_team, engineering_team, customer_success]
+    reason:
+      type: string
+
+reward:
+  range: [-1.0, 1.0]
+  description: >
+    Weighted combination of priority accuracy, category accuracy,
+    escalation correctness, and response quality. Penalties for
+    skipping urgent emails or archiving non-spam.
+
+tasks:
+  - id: easy_triage
+    difficulty: easy
+    description: Classify priority and category for 3 emails with clear signals.
+    n_emails: 3
+    passing_score: 0.70
+
+  - id: medium_triage
+    difficulty: medium
+    description: Triage + escalation decisions for 4 mixed-priority emails.
+    n_emails: 4
+    passing_score: 0.65
+
+  - id: hard_triage
+    difficulty: hard
+    description: Full pipeline — triage, escalate, and respond for 8 emails.
+    n_emails: 8
+    passing_score: 0.60
+
+docker:
+  image: email-triage-env
+  port: 7860
+  command: python app.py
+
+huggingface:
+  space_type: gradio
+  sdk_version: "4.0"
+  tags:
+    - openenv
+    - email-triage
