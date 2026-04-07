@@ -1,39 +1,36 @@
 """
 Hugging Face Spaces entry point.
 
-Exposes:
-  POST /reset        — OpenEnv reset endpoint
-  POST /step         — OpenEnv step endpoint
-  GET  /state        — OpenEnv state endpoint
-  GET  /health       — health check (returns 200)
-  /                  — Gradio UI (mounted at root)
+Single uvicorn server on port 7860.
+FastAPI handles OpenEnv REST endpoints.
+Gradio UI mounted at /ui (no separate Gradio server).
 """
 from __future__ import annotations
 import json
 import os
-from typing import Any, Dict, Optional
+from typing import Optional
 
 import gradio as gr
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel
 
 from triage_env import EmailTriageEnv, Action
 from triage_env.tasks import TASKS
 
+# Tell Gradio NOT to launch its own server
+os.environ["GRADIO_SERVER_PORT"] = "7860"
+os.environ["GRADIO_SERVER_NAME"] = "0.0.0.0"
+
 # ---------------------------------------------------------------------------
-# FastAPI app + shared env state
+# FastAPI
 # ---------------------------------------------------------------------------
 
-app = FastAPI()
+app = FastAPI(title="EmailTriageEnv")
 
 _env: Optional[EmailTriageEnv] = None
 _obs = None
 
-
-# ---------------------------------------------------------------------------
-# Request models
-# ---------------------------------------------------------------------------
 
 class ResetRequest(BaseModel):
     task_id: str = "easy_triage"
@@ -47,10 +44,6 @@ class StepRequest(BaseModel):
     escalate_to: Optional[str] = None
     reason: Optional[str] = None
 
-
-# ---------------------------------------------------------------------------
-# OpenEnv REST endpoints
-# ---------------------------------------------------------------------------
 
 @app.get("/health")
 def health():
@@ -94,24 +87,23 @@ def state():
 
 
 # ---------------------------------------------------------------------------
-# Gradio UI helpers
+# Gradio UI
 # ---------------------------------------------------------------------------
 
-_ui_state: dict = {"env": None, "obs": None}
+_ui: dict = {"env": None, "obs": None}
 
 
 def start_task(task_id: str):
     env = EmailTriageEnv(task_id=task_id)
     obs = env.reset()
-    _ui_state["env"] = env
-    _ui_state["obs"] = obs
-    return _format_obs(obs), "", "Task started. Submit your action below."
+    _ui["env"] = env
+    _ui["obs"] = obs
+    return _fmt(obs), "", "Task started."
 
 
 def submit_action(action_type, priority, category, response_text, escalate_to, reason):
-    env = _ui_state.get("env")
-    obs = _ui_state.get("obs")
-    if env is None or obs is None:
+    env = _ui.get("env")
+    if env is None:
         return "", "", "Please start a task first."
     action = Action(
         action_type=action_type,
@@ -122,116 +114,52 @@ def submit_action(action_type, priority, category, response_text, escalate_to, r
         reason=reason or None,
     )
     result = env.step(action)
-    reward_info = (
-        f"Reward: {result.reward.value:.3f} | {result.reward.feedback}\n"
-        f"Breakdown: {json.dumps(result.reward.breakdown, indent=2)}"
-    )
+    info = f"Reward: {result.reward.value:.3f} | {result.reward.feedback}"
     if result.done:
         score = result.info.get("final_score", 0.0)
         passed = result.info.get("passed", False)
-        _ui_state["env"] = None
-        _ui_state["obs"] = None
-        return "", reward_info, f"Episode done! Final score: {score:.4f} | {'PASSED' if passed else 'FAILED'}"
-    _ui_state["obs"] = result.observation
-    return _format_obs(result.observation), reward_info, "Action submitted. Next email loaded."
+        _ui["env"] = None
+        return "", info, f"Done! Score: {score:.4f} | {'PASSED' if passed else 'FAILED'}"
+    _ui["obs"] = result.observation
+    return _fmt(result.observation), info, "Submitted."
 
 
-def _format_obs(obs) -> str:
+def _fmt(obs) -> str:
     if obs is None:
         return ""
     e = obs.email
-    return (
-        f"Email {obs.step_number + 1} | Remaining: {obs.inbox_remaining}\n"
-        f"{'─'*50}\n"
-        f"From:    {e.sender}\n"
-        f"Subject: {e.subject}\n"
-        f"Body:\n{e.body}"
-    )
+    return f"Email {obs.step_number+1} | Remaining: {obs.inbox_remaining}\n{'─'*40}\nFrom: {e.sender}\nSubject: {e.subject}\n\n{e.body}"
 
 
-def show_tasks():
-    lines = []
-    for tid, t in TASKS.items():
-        lines.append(f"[{t['difficulty'].upper()}] {tid}")
-        lines.append(f"  {t['description']}")
-        lines.append(f"  Emails: {len(t['email_ids'])} | Passing score: {t['passing_score']}")
-        lines.append("")
-    return "\n".join(lines)
-
-
-# ---------------------------------------------------------------------------
-# Gradio UI
-# ---------------------------------------------------------------------------
-
-with gr.Blocks(title="EmailTriageEnv — OpenEnv") as demo:
-    gr.Markdown(
-        """
-# EmailTriageEnv
-**A real-world OpenEnv environment for AI agent training.**
-
-Simulate customer support inbox triage: classify priority, categorize emails,
-escalate to the right team, and write responses. Three difficulty levels.
-        """
-    )
-
-    with gr.Tab("Interactive Demo"):
+with gr.Blocks(title="EmailTriageEnv") as demo:
+    gr.Markdown("# EmailTriageEnv — OpenEnv")
+    with gr.Tab("Demo"):
         with gr.Row():
-            task_dropdown = gr.Dropdown(
-                choices=list(TASKS.keys()), value="easy_triage", label="Select Task"
-            )
-            start_btn = gr.Button("Start Task", variant="primary")
-
-        email_display = gr.Textbox(label="Current Email", lines=8, interactive=False)
-        status_box = gr.Textbox(label="Status", interactive=False)
-
+            td = gr.Dropdown(choices=list(TASKS.keys()), value="easy_triage", label="Task")
+            sb = gr.Button("Start", variant="primary")
+        email_box = gr.Textbox(label="Email", lines=8, interactive=False)
+        status = gr.Textbox(label="Status", interactive=False)
         with gr.Row():
-            action_type = gr.Dropdown(
-                choices=["triage", "respond", "escalate", "archive", "skip"],
-                value="triage", label="Action Type",
-            )
-            priority = gr.Dropdown(
-                choices=["urgent", "high", "normal", "low"],
-                value="normal", label="Priority",
-            )
-            category = gr.Dropdown(
-                choices=["billing", "technical", "general", "spam", "complaint", "request"],
-                value="general", label="Category",
-            )
-
+            at = gr.Dropdown(choices=["triage","respond","escalate","archive","skip"], value="triage", label="Action")
+            pr = gr.Dropdown(choices=["urgent","high","normal","low"], value="normal", label="Priority")
+            cat = gr.Dropdown(choices=["billing","technical","general","spam","complaint","request"], value="general", label="Category")
         with gr.Row():
-            escalate_to = gr.Dropdown(
-                choices=["", "billing_team", "engineering_team", "customer_success"],
-                value="", label="Escalate To (optional)",
-            )
-            reason = gr.Textbox(label="Reason (optional)", lines=1)
+            esc = gr.Dropdown(choices=["","billing_team","engineering_team","customer_success"], value="", label="Escalate To")
+            rsn = gr.Textbox(label="Reason", lines=1)
+        rsp = gr.Textbox(label="Response Text", lines=3)
+        sub = gr.Button("Submit Action")
+        reward_box = gr.Textbox(label="Reward", lines=3, interactive=False)
+        sb.click(start_task, inputs=[td], outputs=[email_box, reward_box, status])
+        sub.click(submit_action, inputs=[at, pr, cat, rsp, esc, rsn], outputs=[email_box, reward_box, status])
 
-        response_text = gr.Textbox(label="Response Text (optional)", lines=3)
-        submit_btn = gr.Button("Submit Action", variant="secondary")
-        reward_display = gr.Textbox(label="Reward & Feedback", lines=5, interactive=False)
-
-        start_btn.click(start_task, inputs=[task_dropdown], outputs=[email_display, reward_display, status_box])
-        submit_btn.click(
-            submit_action,
-            inputs=[action_type, priority, category, response_text, escalate_to, reason],
-            outputs=[email_display, reward_display, status_box],
-        )
-
-    with gr.Tab("Task Descriptions"):
-        gr.Textbox(value=show_tasks(), label="Available Tasks", lines=20, interactive=False)
-
-    with gr.Tab("API Usage"):
-        gr.Code(
-            value='curl -X POST https://your-space.hf.space/reset \\\n  -H "Content-Type: application/json" \\\n  -d \'{"task_id": "easy_triage"}\'',
-            label="REST API Example",
-        )
+# Mount Gradio at /ui — no separate server spawned
+app = gr.mount_gradio_app(app, demo, path="/ui")
 
 
-# Mount Gradio onto FastAPI (Gradio must NOT launch its own server)
-app = gr.mount_gradio_app(app, demo, path="/")
+@app.get("/")
+def root():
+    return RedirectResponse(url="/ui")
 
-# ---------------------------------------------------------------------------
-# Entry point — single uvicorn server on 7860, no second Gradio server
-# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     import uvicorn
