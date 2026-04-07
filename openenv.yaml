@@ -4,3 +4,4 @@ type: space
 runtime: fastapi
 app: app:app
 port: 7860
+description: Real-world customer support inbox triage environment

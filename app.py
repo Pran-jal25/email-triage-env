@@ -9,7 +9,7 @@ import os
 from typing import Optional
 
 import gradio as gr
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -41,7 +41,46 @@ class StepRequest(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "healthy"}
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket):
+    """WebSocket session for persistent environment interaction."""
+    import json
+    await websocket.accept()
+    env = None
+    try:
+        while True:
+            data = await websocket.receive_text()
+            msg = json.loads(data)
+            cmd = msg.get("command")
+
+            if cmd == "reset":
+                task_id = msg.get("task_id", "easy_triage")
+                if task_id not in TASKS:
+                    await websocket.send_text(json.dumps({"error": f"Unknown task_id '{task_id}'"}))
+                    continue
+                env = EmailTriageEnv(task_id=task_id)
+                obs = env.reset()
+                await websocket.send_text(json.dumps({"observation": obs.model_dump()}))
+
+            elif cmd == "step":
+                if env is None:
+                    await websocket.send_text(json.dumps({"error": "Call reset first"}))
+                    continue
+                action = Action(**{k: v for k, v in msg.items() if k in Action.model_fields})
+                result = env.step(action)
+                await websocket.send_text(json.dumps(result.model_dump()))
+
+            elif cmd == "state":
+                if env is None:
+                    await websocket.send_text(json.dumps({"error": "Call reset first"}))
+                    continue
+                await websocket.send_text(json.dumps(env.state().model_dump()))
+
+    except WebSocketDisconnect:
+        pass
 
 
 @app.get("/api/tasks")
