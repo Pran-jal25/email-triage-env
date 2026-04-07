@@ -1,39 +1,118 @@
 """
-Hugging Face Spaces entry point — Gradio UI for EmailTriageEnv.
+Hugging Face Spaces entry point.
 
-Lets users interactively test the environment or run the baseline agent.
+Exposes:
+  POST /reset        — OpenEnv reset endpoint
+  POST /step         — OpenEnv step endpoint
+  GET  /state        — OpenEnv state endpoint
+  GET  /health       — health check (returns 200)
+  /                  — Gradio UI (mounted at root)
 """
 from __future__ import annotations
 import json
 import os
+from typing import Any, Dict, Optional
 
 import gradio as gr
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from triage_env import EmailTriageEnv, Action
 from triage_env.tasks import TASKS
 
+# ---------------------------------------------------------------------------
+# FastAPI app + shared env state
+# ---------------------------------------------------------------------------
+
+app = FastAPI()
+
+_env: Optional[EmailTriageEnv] = None
+_obs = None
+
 
 # ---------------------------------------------------------------------------
-# Interactive demo helpers
+# Request models
 # ---------------------------------------------------------------------------
 
-_env_state: dict = {"env": None, "obs": None}
+class ResetRequest(BaseModel):
+    task_id: str = "easy_triage"
+
+
+class StepRequest(BaseModel):
+    action_type: str
+    priority: Optional[str] = None
+    category: Optional[str] = None
+    response_text: Optional[str] = None
+    escalate_to: Optional[str] = None
+    reason: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# OpenEnv REST endpoints
+# ---------------------------------------------------------------------------
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.post("/reset")
+def reset(req: ResetRequest = None):
+    global _env, _obs
+    task_id = (req.task_id if req else None) or "easy_triage"
+    if task_id not in TASKS:
+        raise HTTPException(status_code=400, detail=f"Unknown task_id '{task_id}'")
+    _env = EmailTriageEnv(task_id=task_id)
+    _obs = _env.reset()
+    return JSONResponse(content=_obs.model_dump())
+
+
+@app.post("/step")
+def step(req: StepRequest):
+    global _obs
+    if _env is None:
+        raise HTTPException(status_code=400, detail="Call /reset first")
+    action = Action(
+        action_type=req.action_type,
+        priority=req.priority,
+        category=req.category,
+        response_text=req.response_text,
+        escalate_to=req.escalate_to,
+        reason=req.reason,
+    )
+    result = _env.step(action)
+    _obs = result.observation
+    return JSONResponse(content=result.model_dump())
+
+
+@app.get("/state")
+def state():
+    if _env is None:
+        raise HTTPException(status_code=400, detail="Call /reset first")
+    return JSONResponse(content=_env.state().model_dump())
+
+
+# ---------------------------------------------------------------------------
+# Gradio UI helpers
+# ---------------------------------------------------------------------------
+
+_ui_state: dict = {"env": None, "obs": None}
 
 
 def start_task(task_id: str):
     env = EmailTriageEnv(task_id=task_id)
     obs = env.reset()
-    _env_state["env"] = env
-    _env_state["obs"] = obs
+    _ui_state["env"] = env
+    _ui_state["obs"] = obs
     return _format_obs(obs), "", "Task started. Submit your action below."
 
 
 def submit_action(action_type, priority, category, response_text, escalate_to, reason):
-    env = _env_state.get("env")
-    obs = _env_state.get("obs")
+    env = _ui_state.get("env")
+    obs = _ui_state.get("obs")
     if env is None or obs is None:
         return "", "", "Please start a task first."
-
     action = Action(
         action_type=action_type,
         priority=priority or None,
@@ -42,21 +121,18 @@ def submit_action(action_type, priority, category, response_text, escalate_to, r
         escalate_to=escalate_to or None,
         reason=reason or None,
     )
-
     result = env.step(action)
     reward_info = (
         f"Reward: {result.reward.value:.3f} | {result.reward.feedback}\n"
         f"Breakdown: {json.dumps(result.reward.breakdown, indent=2)}"
     )
-
     if result.done:
         score = result.info.get("final_score", 0.0)
         passed = result.info.get("passed", False)
-        _env_state["env"] = None
-        _env_state["obs"] = None
+        _ui_state["env"] = None
+        _ui_state["obs"] = None
         return "", reward_info, f"Episode done! Final score: {score:.4f} | {'PASSED' if passed else 'FAILED'}"
-
-    _env_state["obs"] = result.observation
+    _ui_state["obs"] = result.observation
     return _format_obs(result.observation), reward_info, "Action submitted. Next email loaded."
 
 
@@ -101,9 +177,7 @@ escalate to the right team, and write responses. Three difficulty levels.
     with gr.Tab("Interactive Demo"):
         with gr.Row():
             task_dropdown = gr.Dropdown(
-                choices=list(TASKS.keys()),
-                value="easy_triage",
-                label="Select Task",
+                choices=list(TASKS.keys()), value="easy_triage", label="Select Task"
             )
             start_btn = gr.Button("Start Task", variant="primary")
 
@@ -113,25 +187,21 @@ escalate to the right team, and write responses. Three difficulty levels.
         with gr.Row():
             action_type = gr.Dropdown(
                 choices=["triage", "respond", "escalate", "archive", "skip"],
-                value="triage",
-                label="Action Type",
+                value="triage", label="Action Type",
             )
             priority = gr.Dropdown(
                 choices=["urgent", "high", "normal", "low"],
-                value="normal",
-                label="Priority",
+                value="normal", label="Priority",
             )
             category = gr.Dropdown(
                 choices=["billing", "technical", "general", "spam", "complaint", "request"],
-                value="general",
-                label="Category",
+                value="general", label="Category",
             )
 
         with gr.Row():
             escalate_to = gr.Dropdown(
                 choices=["", "billing_team", "engineering_team", "customer_success"],
-                value="",
-                label="Escalate To (optional)",
+                value="", label="Escalate To (optional)",
             )
             reason = gr.Textbox(label="Reason (optional)", lines=1)
 
@@ -151,31 +221,18 @@ escalate to the right team, and write responses. Three difficulty levels.
 
     with gr.Tab("API Usage"):
         gr.Code(
-            value="""from triage_env import EmailTriageEnv, Action
-
-env = EmailTriageEnv(task_id="easy_triage")
-obs = env.reset()
-
-while True:
-    action = Action(
-        action_type="triage",
-        priority="urgent",
-        category="billing",
-        reason="Payment issue with urgency signals"
-    )
-    result = env.step(action)
-    print(f"Reward: {result.reward.value:.3f} | {result.reward.feedback}")
-    if result.done:
-        print(f"Final score: {result.info['final_score']:.4f}")
-        break
-    obs = result.observation
-
-# Check state at any time
-state = env.state()
-print(state.model_dump_json(indent=2))
-""",
-            label="Python API Example",
+            value='curl -X POST https://your-space.hf.space/reset \\\n  -H "Content-Type: application/json" \\\n  -d \'{"task_id": "easy_triage"}\'',
+            label="REST API Example",
         )
 
 
-demo.launch(server_name="0.0.0.0", server_port=int(os.environ.get("PORT", 7860)))
+# Mount Gradio onto FastAPI
+app = gr.mount_gradio_app(app, demo, path="/")
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 7860)))
