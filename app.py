@@ -226,13 +226,18 @@ escalate to the right team, and write responses. Three difficulty levels.
         )
 
 
-# Mount Gradio onto FastAPI
+# Mount Gradio onto FastAPI (Gradio must NOT launch its own server)
 app = gr.mount_gradio_app(app, demo, path="/")
 
 # ---------------------------------------------------------------------------
-# Entry point
+# Entry point — single uvicorn server on 7860, no second Gradio server
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 7860)))
+    uvicorn.run(
+        "app:app",
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 7860)),
+        workers=1,
+    )
