@@ -10,7 +10,7 @@ from typing import Optional
 
 import gradio as gr
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from triage_env import EmailTriageEnv, Action
@@ -44,7 +44,7 @@ def health():
     return {"status": "ok"}
 
 
-@app.get("/tasks")
+@app.get("/api/tasks")
 def list_tasks():
     return {
         tid: {
@@ -57,6 +57,7 @@ def list_tasks():
     }
 
 
+@app.post("/api/reset")
 @app.post("/reset")
 def reset(req: ResetRequest = None):
     global _env, _obs
@@ -68,6 +69,7 @@ def reset(req: ResetRequest = None):
     return JSONResponse(content=_obs.model_dump())
 
 
+@app.post("/api/step")
 @app.post("/step")
 def step(req: StepRequest):
     global _obs
@@ -86,6 +88,7 @@ def step(req: StepRequest):
     return JSONResponse(content=result.model_dump())
 
 
+@app.get("/api/state")
 @app.get("/state")
 def state():
     if _env is None:
@@ -217,13 +220,8 @@ escalate to the right team, and write responses. Three difficulty levels.
         gr.Textbox(value=show_tasks(), label="Available Tasks", lines=15, interactive=False)
 
 
-# Mount Gradio at /ui, redirect / to /ui
-app = gr.mount_gradio_app(app, demo, path="/ui")
-
-
-@app.get("/")
-def root():
-    return RedirectResponse(url="/ui")
+# Mount Gradio at root /
+app = gr.mount_gradio_app(app, demo, path="/")
 
 
 # ---------------------------------------------------------------------------
