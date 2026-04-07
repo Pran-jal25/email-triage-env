@@ -1,36 +1,38 @@
 """
-Hugging Face Spaces entry point.
+Hugging Face Spaces entry point — pure FastAPI, no Gradio dependency.
 
-Single uvicorn server on port 7860.
-FastAPI handles OpenEnv REST endpoints.
-Gradio UI mounted at /ui (no separate Gradio server).
+OpenEnv REST API:
+  GET  /          — health check
+  GET  /health    — health check
+  POST /reset     — reset environment, returns first observation
+  POST /step      — take action, returns StepResult
+  GET  /state     — current environment state
+  GET  /tasks     — list available tasks
 """
 from __future__ import annotations
-import json
 import os
 from typing import Optional
 
-import gradio as gr
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, HTMLResponse
 from pydantic import BaseModel
 
 from triage_env import EmailTriageEnv, Action
 from triage_env.tasks import TASKS
 
-# Tell Gradio NOT to launch its own server
-os.environ["GRADIO_SERVER_PORT"] = "7860"
-os.environ["GRADIO_SERVER_NAME"] = "0.0.0.0"
+app = FastAPI(title="EmailTriageEnv — OpenEnv")
 
 # ---------------------------------------------------------------------------
-# FastAPI
+# Shared env state
 # ---------------------------------------------------------------------------
-
-app = FastAPI(title="EmailTriageEnv")
 
 _env: Optional[EmailTriageEnv] = None
 _obs = None
 
+
+# ---------------------------------------------------------------------------
+# Request schemas
+# ---------------------------------------------------------------------------
 
 class ResetRequest(BaseModel):
     task_id: str = "easy_triage"
@@ -45,9 +47,48 @@ class StepRequest(BaseModel):
     reason: Optional[str] = None
 
 
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
+@app.get("/", response_class=HTMLResponse)
+def root():
+    tasks_html = "".join(
+        f"<li><b>{tid}</b> — {t['difficulty']} — {len(t['email_ids'])} emails</li>"
+        for tid, t in TASKS.items()
+    )
+    return f"""
+    <html><body style="font-family:sans-serif;max-width:600px;margin:40px auto">
+    <h1>EmailTriageEnv</h1>
+    <p>OpenEnv-compliant email triage environment.</p>
+    <h3>Tasks</h3><ul>{tasks_html}</ul>
+    <h3>API</h3>
+    <ul>
+      <li><code>POST /reset</code> — start episode</li>
+      <li><code>POST /step</code> — submit action</li>
+      <li><code>GET /state</code> — current state</li>
+      <li><code>GET /tasks</code> — list tasks</li>
+    </ul>
+    </body></html>
+    """
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/tasks")
+def list_tasks():
+    return {
+        tid: {
+            "difficulty": t["difficulty"],
+            "description": t["description"],
+            "n_emails": len(t["email_ids"]),
+            "passing_score": t["passing_score"],
+        }
+        for tid, t in TASKS.items()
+    }
 
 
 @app.post("/reset")
@@ -87,79 +128,8 @@ def state():
 
 
 # ---------------------------------------------------------------------------
-# Gradio UI
+# Entry point
 # ---------------------------------------------------------------------------
-
-_ui: dict = {"env": None, "obs": None}
-
-
-def start_task(task_id: str):
-    env = EmailTriageEnv(task_id=task_id)
-    obs = env.reset()
-    _ui["env"] = env
-    _ui["obs"] = obs
-    return _fmt(obs), "", "Task started."
-
-
-def submit_action(action_type, priority, category, response_text, escalate_to, reason):
-    env = _ui.get("env")
-    if env is None:
-        return "", "", "Please start a task first."
-    action = Action(
-        action_type=action_type,
-        priority=priority or None,
-        category=category or None,
-        response_text=response_text or None,
-        escalate_to=escalate_to or None,
-        reason=reason or None,
-    )
-    result = env.step(action)
-    info = f"Reward: {result.reward.value:.3f} | {result.reward.feedback}"
-    if result.done:
-        score = result.info.get("final_score", 0.0)
-        passed = result.info.get("passed", False)
-        _ui["env"] = None
-        return "", info, f"Done! Score: {score:.4f} | {'PASSED' if passed else 'FAILED'}"
-    _ui["obs"] = result.observation
-    return _fmt(result.observation), info, "Submitted."
-
-
-def _fmt(obs) -> str:
-    if obs is None:
-        return ""
-    e = obs.email
-    return f"Email {obs.step_number+1} | Remaining: {obs.inbox_remaining}\n{'─'*40}\nFrom: {e.sender}\nSubject: {e.subject}\n\n{e.body}"
-
-
-with gr.Blocks(title="EmailTriageEnv") as demo:
-    gr.Markdown("# EmailTriageEnv — OpenEnv")
-    with gr.Tab("Demo"):
-        with gr.Row():
-            td = gr.Dropdown(choices=list(TASKS.keys()), value="easy_triage", label="Task")
-            sb = gr.Button("Start", variant="primary")
-        email_box = gr.Textbox(label="Email", lines=8, interactive=False)
-        status = gr.Textbox(label="Status", interactive=False)
-        with gr.Row():
-            at = gr.Dropdown(choices=["triage","respond","escalate","archive","skip"], value="triage", label="Action")
-            pr = gr.Dropdown(choices=["urgent","high","normal","low"], value="normal", label="Priority")
-            cat = gr.Dropdown(choices=["billing","technical","general","spam","complaint","request"], value="general", label="Category")
-        with gr.Row():
-            esc = gr.Dropdown(choices=["","billing_team","engineering_team","customer_success"], value="", label="Escalate To")
-            rsn = gr.Textbox(label="Reason", lines=1)
-        rsp = gr.Textbox(label="Response Text", lines=3)
-        sub = gr.Button("Submit Action")
-        reward_box = gr.Textbox(label="Reward", lines=3, interactive=False)
-        sb.click(start_task, inputs=[td], outputs=[email_box, reward_box, status])
-        sub.click(submit_action, inputs=[at, pr, cat, rsp, esc, rsn], outputs=[email_box, reward_box, status])
-
-# Mount Gradio at /ui — no separate server spawned
-app = gr.mount_gradio_app(app, demo, path="/ui")
-
-
-@app.get("/")
-def root():
-    return RedirectResponse(url="/ui")
-
 
 if __name__ == "__main__":
     import uvicorn
