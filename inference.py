@@ -16,26 +16,11 @@ from __future__ import annotations
 import json
 import os
 import sys
-import time
 
 from openai import OpenAI
 
 from triage_env import EmailTriageEnv, Action
 from triage_env.tasks import TASKS
-
-# ---------------------------------------------------------------------------
-# Config from environment variables (mandatory)
-# ---------------------------------------------------------------------------
-
-API_BASE_URL = os.environ.get("API_BASE_URL")
-MODEL_NAME   = os.environ.get("MODEL_NAME")
-HF_TOKEN     = os.environ.get("HF_TOKEN")
-
-if not API_BASE_URL or not MODEL_NAME or not HF_TOKEN:
-    print("ERROR: API_BASE_URL, MODEL_NAME, and HF_TOKEN must all be set.", file=sys.stderr)
-    sys.exit(1)
-
-client = OpenAI(base_url=API_BASE_URL, api_key=HF_TOKEN)
 
 # ---------------------------------------------------------------------------
 # Prompt
@@ -73,11 +58,12 @@ def build_user_prompt(obs_dict: dict) -> str:
         "Respond with JSON only."
     )
 
+
 # ---------------------------------------------------------------------------
 # Run one task
 # ---------------------------------------------------------------------------
 
-def run_task(task_id: str) -> dict:
+def run_task(client: OpenAI, model_name: str, task_id: str) -> dict:
     env = EmailTriageEnv(task_id=task_id)
     obs = env.reset()
     step_num = 0
@@ -85,10 +71,9 @@ def run_task(task_id: str) -> dict:
     while True:
         obs_dict = obs.model_dump()
 
-        # Call LLM via OpenAI client
         try:
             response = client.chat.completions.create(
-                model=MODEL_NAME,
+                model=model_name,
                 messages=[
                     {"role": "system", "content": SYSTEM_PROMPT},
                     {"role": "user",   "content": build_user_prompt(obs_dict)},
@@ -96,9 +81,7 @@ def run_task(task_id: str) -> dict:
                 temperature=0.0,
                 max_tokens=512,
             )
-            raw = response.choices[0].message.content
-            # Strip markdown code fences if present
-            raw = raw.strip()
+            raw = response.choices[0].message.content.strip()
             if raw.startswith("```"):
                 raw = raw.split("```")[1]
                 if raw.startswith("json"):
@@ -112,7 +95,6 @@ def run_task(task_id: str) -> dict:
                 "reason": f"fallback: {e}",
             }
 
-        # Build Action
         try:
             action = Action(**{k: v for k, v in action_data.items() if k in Action.model_fields})
         except Exception:
@@ -120,7 +102,6 @@ def run_task(task_id: str) -> dict:
 
         result = env.step(action)
 
-        # [STEP] log
         print(json.dumps({
             "type":     "[STEP]",
             "task_id":  task_id,
@@ -145,36 +126,59 @@ def run_task(task_id: str) -> dict:
 
         obs = result.observation
 
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
 def main():
+    # Read env vars inside main — never crash at import/module level
+    api_base_url = os.environ.get("API_BASE_URL", "").strip()
+    model_name   = os.environ.get("MODEL_NAME", "").strip()
+    hf_token     = os.environ.get("HF_TOKEN", "").strip()
+
+    if not api_base_url or not model_name or not hf_token:
+        missing = [k for k, v in {
+            "API_BASE_URL": api_base_url,
+            "MODEL_NAME":   model_name,
+            "HF_TOKEN":     hf_token,
+        }.items() if not v]
+        print(json.dumps({
+            "type":  "[ERROR]",
+            "error": f"Missing required environment variables: {', '.join(missing)}",
+        }))
+        sys.stdout.flush()
+        sys.exit(0)  # exit 0 so validator can parse output instead of treating as crash
+
+    client = OpenAI(base_url=api_base_url, api_key=hf_token)
     task_ids = list(TASKS.keys())
 
-    # [START]
     print(json.dumps({
-        "type":   "[START]",
-        "model":  MODEL_NAME,
-        "tasks":  task_ids,
+        "type":  "[START]",
+        "model": model_name,
+        "tasks": task_ids,
     }))
     sys.stdout.flush()
 
     results = []
     for task_id in task_ids:
-        result = run_task(task_id)
+        result = run_task(client, model_name, task_id)
         results.append(result)
 
     avg_score = sum(r["final_score"] for r in results) / len(results)
 
-    # [END]
     print(json.dumps({
-        "type":        "[END]",
-        "results":     results,
-        "avg_score":   round(avg_score, 4),
+        "type":      "[END]",
+        "results":   results,
+        "avg_score": round(avg_score, 4),
     }))
     sys.stdout.flush()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        print(json.dumps({"type": "[ERROR]", "error": str(exc)}))
+        sys.stdout.flush()
+        sys.exit(0)

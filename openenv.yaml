@@ -5,3 +5,10 @@ runtime: fastapi
 app: app:app
 port: 7860
 description: Real-world customer support inbox triage environment
+
+inference:
+  entrypoint: python inference.py
+  env:
+    API_BASE_URL: ${API_BASE_URL}
+    MODEL_NAME: ${MODEL_NAME}
+    HF_TOKEN: ${HF_TOKEN}
