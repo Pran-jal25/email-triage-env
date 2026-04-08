@@ -98,14 +98,14 @@ def list_tasks():
 
 @app.post("/api/reset")
 @app.post("/reset")
-def reset(req: ResetRequest = None):
+def reset(req: Optional[ResetRequest] = None):
     global _env, _obs
     task_id = (req.task_id if req else None) or "easy_triage"
     if task_id not in TASKS:
         raise HTTPException(status_code=400, detail=f"Unknown task_id '{task_id}'")
     _env = EmailTriageEnv(task_id=task_id)
     _obs = _env.reset()
-    return JSONResponse(content=_obs.model_dump())
+    return JSONResponse(content={"status": "ok", "task_id": task_id, **_obs.model_dump()})
 
 
 @app.post("/api/step")

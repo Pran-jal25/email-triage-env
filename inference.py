@@ -1,34 +1,72 @@
 """
-inference.py — OpenEnv submission inference script for EmailTriageEnv.
+inference.py — OpenEnv submission for EmailTriageEnv.
 
-Env vars injected by validator:
-    API_BASE_URL   LiteLLM proxy base URL
-    API_KEY        Proxy API key
-    MODEL_NAME     Model identifier
+Env vars (injected by validator):
+    API_BASE_URL      LiteLLM proxy endpoint
+    HF_TOKEN / API_KEY  Proxy API key
+    MODEL_NAME        Model identifier
 """
 from __future__ import annotations
 import json
 import os
 import sys
+from typing import List, Optional
 
 from openai import OpenAI
 
 from triage_env import EmailTriageEnv, Action
 from triage_env.tasks import TASKS
 
-SYSTEM_PROMPT = """You are an expert customer support triage agent.
-You will be shown one email at a time and must decide how to handle it.
+# ---------------------------------------------------------------------------
+# Config — match validator injection pattern exactly
+# ---------------------------------------------------------------------------
 
-DECISION RULES (follow strictly):
+API_KEY      = os.getenv("HF_TOKEN") or os.getenv("API_KEY")
+API_BASE_URL = os.getenv("API_BASE_URL") or "https://router.huggingface.co/v1"
+MODEL_NAME   = os.getenv("MODEL_NAME") or "Qwen/Qwen2.5-72B-Instruct"
+
+# ---------------------------------------------------------------------------
+# Structured stdout helpers (mandatory format)
+# ---------------------------------------------------------------------------
+
+def log_start(task: str, env: str, model: str) -> None:
+    print(f"[START] task={task} env={env} model={model}", flush=True)
+
+
+def log_step(step: int, action: str, reward: float, done: bool, error: Optional[str]) -> None:
+    error_val = error if error else "null"
+    print(
+        f"[STEP] step={step} action={action} reward={reward:.2f} "
+        f"done={str(done).lower()} error={error_val}",
+        flush=True,
+    )
+
+
+def log_end(success: bool, steps: int, score: float, rewards: List[float]) -> None:
+    rewards_str = ",".join(f"{r:.2f}" for r in rewards)
+    print(
+        f"[END] success={str(success).lower()} steps={steps} "
+        f"score={score:.3f} rewards={rewards_str}",
+        flush=True,
+    )
+
+# ---------------------------------------------------------------------------
+# Prompt
+# ---------------------------------------------------------------------------
+
+SYSTEM_PROMPT = """You are an expert customer support triage agent.
+Decide how to handle each email shown to you.
+
+RULES:
 1. SPAM → action_type="archive", priority="low", category="spam"
 2. Needs specialist:
-   - Billing/payment issues → action_type="escalate", escalate_to="billing_team"
-   - Technical/API/infra issues → action_type="escalate", escalate_to="engineering_team"
-   - Serious complaints, data loss → action_type="escalate", escalate_to="customer_success"
+   - Billing/payment → action_type="escalate", escalate_to="billing_team"
+   - Technical/API/infra → action_type="escalate", escalate_to="engineering_team"
+   - Serious complaint/data loss → action_type="escalate", escalate_to="customer_success"
 3. Question/request you can answer → action_type="respond", response_text must be 40+ words
 4. Otherwise → action_type="triage"
 
-PRIORITY: urgent=account suspended/production down/data loss, high=API errors/complaints, normal=billing questions/requests, low=feature requests/spam
+PRIORITY: urgent=suspended/production down/data loss, high=API errors/complaints, normal=billing questions/requests, low=feature requests/spam
 
 Respond ONLY with valid JSON, no markdown:
 {"action_type":"...","priority":"...","category":"...","response_text":"...or null","escalate_to":"...or null","reason":"..."}
@@ -39,100 +77,102 @@ def build_user_prompt(obs_dict: dict) -> str:
     email = obs_dict["email"]
     total = obs_dict["inbox_remaining"] + obs_dict["step_number"]
     return (
-        f"Task: {obs_dict['task_description']}\n\n"
+        f"Task: {obs_dict['task_description']}\n"
         f"Email {obs_dict['step_number'] + 1}/{total}\n"
         f"From: {email['sender']}\n"
         f"Subject: {email['subject']}\n"
-        f"Body: {email['body']}\n\n"
+        f"Body: {email['body']}\n"
         "JSON only:"
     )
 
+# ---------------------------------------------------------------------------
+# Run one task
+# ---------------------------------------------------------------------------
 
-def run_task(client: OpenAI, model_name: str, task_id: str) -> dict:
+def run_task(client: OpenAI, task_id: str) -> dict:
     env = EmailTriageEnv(task_id=task_id)
     obs = env.reset()
-    step_num = 0
 
-    while True:
-        obs_dict = obs.model_dump()
+    rewards: List[float] = []
+    steps_taken = 0
+    score = 0.0
+    success = False
 
-        # Call LLM — no silent fallback, let it raise so we know if proxy fails
-        response = client.chat.completions.create(
-            model=model_name,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user",   "content": build_user_prompt(obs_dict)},
-            ],
-            temperature=0.0,
-            max_tokens=512,
-        )
-        raw = response.choices[0].message.content.strip()
-        if raw.startswith("```"):
-            raw = raw.split("```")[1]
-            if raw.startswith("json"):
-                raw = raw[4:]
+    log_start(task=task_id, env="email-triage-env", model=MODEL_NAME)
 
-        try:
-            action_data = json.loads(raw.strip())
-        except json.JSONDecodeError:
-            action_data = {"action_type": "triage", "priority": "normal", "category": "general"}
+    try:
+        step = 0
+        while True:
+            obs_dict = obs.model_dump()
+            error_msg = None
 
-        try:
-            action = Action(**{k: v for k, v in action_data.items() if k in Action.model_fields})
-        except Exception:
-            action = Action(action_type="triage", priority="normal", category="general")
+            try:
+                response = client.chat.completions.create(
+                    model=MODEL_NAME,
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user",   "content": build_user_prompt(obs_dict)},
+                    ],
+                    temperature=0.0,
+                    max_tokens=512,
+                )
+                raw = response.choices[0].message.content.strip()
+                if raw.startswith("```"):
+                    raw = raw.split("```")[1]
+                    if raw.startswith("json"):
+                        raw = raw[4:]
+                action_data = json.loads(raw.strip())
+            except Exception as e:
+                error_msg = str(e)
+                action_data = {"action_type": "triage", "priority": "normal", "category": "general"}
 
-        result = env.step(action)
+            try:
+                action = Action(**{k: v for k, v in action_data.items() if k in Action.model_fields})
+            except Exception:
+                action = Action(action_type="triage", priority="normal", category="general")
 
-        print(
-            f"[STEP] task={task_id} step={step_num} email_id={obs_dict['email']['id']} "
-            f"action={action.action_type} priority={action.priority} "
-            f"category={action.category} reward={result.reward.value:.4f} "
-            f"feedback={result.reward.feedback!r}",
-            flush=True,
-        )
+            result = env.step(action)
+            reward = result.reward.value
+            done = result.done
+            rewards.append(reward)
+            steps_taken = step + 1
 
-        step_num += 1
+            log_step(
+                step=steps_taken,
+                action=action.action_type,
+                reward=reward,
+                done=done,
+                error=error_msg,
+            )
 
-        if result.done:
-            return {
-                "task_id":     task_id,
-                "final_score": result.info.get("final_score", 0.0),
-                "passed":      result.info.get("passed", False),
-                "steps":       step_num,
-            }
+            if done:
+                score = result.info.get("final_score", 0.0)
+                passing = TASKS[task_id]["passing_score"]
+                success = score >= passing
+                break
 
-        obs = result.observation
+            obs = result.observation
+            step += 1
 
+    finally:
+        log_end(success=success, steps=steps_taken, score=score, rewards=rewards)
+
+    return {"task_id": task_id, "score": score, "success": success, "steps": steps_taken}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
 
 def main():
-    api_base_url = os.environ["API_BASE_URL"].strip()
-    model_name   = os.environ["MODEL_NAME"].strip()
-    api_key      = os.environ["API_KEY"].strip()
+    if not API_KEY:
+        log_start(task="none", env="email-triage-env", model=MODEL_NAME)
+        log_end(success=False, steps=0, score=0.0, rewards=[])
+        sys.exit(0)
 
-    # Ensure base URL ends without trailing slash; LiteLLM expects /v1 suffix
-    if not api_base_url.endswith("/v1"):
-        api_base_url = api_base_url.rstrip("/") + "/v1"
+    client = OpenAI(base_url=API_BASE_URL, api_key=API_KEY)
 
-    print(f"[DEBUG] base_url={api_base_url} model={model_name} key_prefix={api_key[:8]}...", flush=True)
-
-    client   = OpenAI(base_url=api_base_url, api_key=api_key)
-    task_ids = list(TASKS.keys())
-
-    print(f"[START] task={','.join(task_ids)} model={model_name}", flush=True)
-
-    results = []
-    for task_id in task_ids:
-        result = run_task(client, model_name, task_id)
-        results.append(result)
-        print(
-            f"[END] task={task_id} score={result['final_score']:.4f} "
-            f"passed={result['passed']} steps={result['steps']}",
-            flush=True,
-        )
-
-    avg_score = sum(r["final_score"] for r in results) / len(results)
-    print(f"[END] avg_score={round(avg_score, 4)} tasks={len(results)}", flush=True)
+    for task_id in TASKS:
+        run_task(client, task_id)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy source
 COPY . .
 
+# Install local triage_env package so imports work in both app and inference
+RUN pip install --no-cache-dir -e .
+
 # Hugging Face Spaces runs as non-root user 1000
 RUN useradd -m -u 1000 appuser && chown -R appuser /app
 USER appuser
