@@ -139,19 +139,20 @@ def run_task(client: OpenAI, model_name: str, task_id: str) -> dict:
 def main():
     api_base_url = os.environ.get("API_BASE_URL", "").strip()
     model_name   = os.environ.get("MODEL_NAME", "").strip()
-    hf_token     = os.environ.get("HF_TOKEN", "").strip()
+    # Validator injects API_KEY; fall back to HF_TOKEN for local testing
+    api_key      = os.environ.get("API_KEY", os.environ.get("HF_TOKEN", "")).strip()
 
-    if not api_base_url or not model_name or not hf_token:
+    if not api_base_url or not model_name or not api_key:
         missing = [k for k, v in {
             "API_BASE_URL": api_base_url,
             "MODEL_NAME":   model_name,
-            "HF_TOKEN":     hf_token,
+            "API_KEY":      api_key,
         }.items() if not v]
         print(f"[START] task=none model=none", flush=True)
         print(f"[END] task=none score=0.0 passed=False steps=0 error=missing:{','.join(missing)}", flush=True)
         sys.exit(0)
 
-    client   = OpenAI(base_url=api_base_url, api_key=hf_token)
+    client   = OpenAI(base_url=api_base_url, api_key=api_key)
     task_ids = list(TASKS.keys())
 
     print(f"[START] task={','.join(task_ids)} model={model_name}", flush=True)
