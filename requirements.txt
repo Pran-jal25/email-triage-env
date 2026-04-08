@@ -5,3 +5,4 @@ pyyaml>=6.0
 fastapi>=0.110.0
 uvicorn>=0.29.0
 requests>=2.31.0
+openenv-core[core] @ git+https://github.com/meta-pytorch/OpenEnv.git@v0.2.3
